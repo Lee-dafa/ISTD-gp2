@@ -5,15 +5,15 @@ from pathlib import Path
 
 
 class DINOv2Encoder(nn.Module):
-    """Frozen DINOv2 ViT-S/14 encoder.
+    """DINOv2 ViT-S/14 encoder with optional partial fine-tuning.
 
     Input:
         x: Tensor with shape [B, 3, H, W]
 
     Output:
-        feature_map: Tensor with shape [B, C, ceil(H/14), ceil(W/14)]. If H or W
-        is not divisible by 14, the input is padded inside this encoder before
-        being sent to DINOv2.
+        A final feature map, or a tuple of intermediate feature maps when
+        ``out_indices`` is configured. All maps have shape
+        [B, C, ceil(H/14), ceil(W/14)].
     """
 
     def __init__(
@@ -22,6 +22,8 @@ class DINOv2Encoder(nn.Module):
         normalize=True,
         repo_or_dir="facebookresearch/dinov2",
         source="github",
+        trainable_blocks=0,
+        out_indices=None,
     ):
         super().__init__()
 
@@ -34,9 +36,8 @@ class DINOv2Encoder(nn.Module):
             model_name=model_name,
             source=source,
         )
-        self.backbone.eval()
-        for param in self.backbone.parameters():
-            param.requires_grad = False
+        self.out_indices = self._validate_out_indices(out_indices)
+        self.set_trainable_blocks(trainable_blocks)
 
         if self.normalize:
             mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
@@ -83,20 +84,83 @@ class DINOv2Encoder(nn.Module):
 
         return None
 
+    def set_trainable_blocks(self, num_blocks):
+        """Freeze DINOv2 except for its last ``num_blocks`` transformer blocks."""
+        total_blocks = len(self.backbone.blocks)
+        if num_blocks < 0 or num_blocks > total_blocks:
+            raise ValueError(
+                f"trainable_blocks must be between 0 and {total_blocks}, "
+                f"got {num_blocks}."
+            )
+
+        self.trainable_blocks = num_blocks
+        for param in self.backbone.parameters():
+            param.requires_grad = False
+
+        if num_blocks > 0:
+            for block in self.backbone.blocks[-num_blocks:]:
+                for param in block.parameters():
+                    param.requires_grad = True
+
+            if hasattr(self.backbone, "norm"):
+                for param in self.backbone.norm.parameters():
+                    param.requires_grad = True
+
+        self.train(self.training)
+
+    def _validate_out_indices(self, out_indices):
+        if out_indices is None:
+            return None
+
+        indices = tuple(int(index) for index in out_indices)
+        total_blocks = len(self.backbone.blocks)
+        if not indices:
+            raise ValueError("out_indices must contain at least one block index.")
+        if len(set(indices)) != len(indices):
+            raise ValueError(f"out_indices contains duplicate values: {indices}")
+        if tuple(sorted(indices)) != indices:
+            raise ValueError(f"out_indices must be in ascending order, got {indices}.")
+        if indices[0] < 0 or indices[-1] >= total_blocks:
+            raise ValueError(
+                f"out_indices must be between 0 and {total_blocks - 1}, "
+                f"got {indices}."
+            )
+        return indices
+
     def train(self, mode=True):
         super().train(mode)
+
+        # Keep frozen blocks deterministic while allowing the selected tail
+        # blocks to use their normal training behavior.
         self.backbone.eval()
+        if mode and self.trainable_blocks > 0:
+            for block in self.backbone.blocks[-self.trainable_blocks:]:
+                block.train()
+            if hasattr(self.backbone, "norm"):
+                self.backbone.norm.train()
+
         return self
 
+    def _extract_backbone_features(self, x):
+        if self.out_indices is None:
+            return self.backbone.forward_features(x)
+        return self.backbone.get_intermediate_layers(
+            x,
+            n=self.out_indices,
+            reshape=True,
+            return_class_token=False,
+            norm=True,
+        )
+
     def forward(self, x):
-        """Extract patch-level DINOv2 features and reshape them to a map.
+        """Extract final or intermediate patch-level DINOv2 features.
 
         Steps:
             1. Validate the input shape [B, 3, H, W].
             2. Optionally apply ImageNet normalization required by DINOv2.
-            3. Run frozen DINOv2 with forward_features().
-            4. Read x_norm_patchtokens with shape [B, N, C].
-            5. Reshape patch tokens to [B, C, H/14, W/14].
+            3. Run DINOv2 with gradients when tail blocks are trainable.
+            4. Return selected intermediate maps when out_indices is configured.
+            5. Otherwise reshape final patch tokens to [B, C, H/14, W/14].
         """
         if x.ndim != 4:
             raise ValueError(f"Expected input shape [B, 3, H, W], got {tuple(x.shape)}")
@@ -116,8 +180,24 @@ class DINOv2Encoder(nn.Module):
         padded_height = height + pad_height
         padded_width = width + pad_width
 
-        with torch.no_grad():
-            features = self.backbone.forward_features(x)
+        if self.trainable_blocks == 0:
+            with torch.no_grad():
+                features = self._extract_backbone_features(x)
+        else:
+            features = self._extract_backbone_features(x)
+
+        if self.out_indices is not None:
+            expected_size = (
+                padded_height // self.patch_size,
+                padded_width // self.patch_size,
+            )
+            for index, feature_map in zip(self.out_indices, features):
+                if feature_map.shape[-2:] != expected_size:
+                    raise RuntimeError(
+                        f"DINOv2 block {index} returned spatial size "
+                        f"{tuple(feature_map.shape[-2:])}, expected {expected_size}."
+                    )
+            return features
 
         patch_tokens = features["x_norm_patchtokens"]
         batch_size, num_patches, channels = patch_tokens.shape

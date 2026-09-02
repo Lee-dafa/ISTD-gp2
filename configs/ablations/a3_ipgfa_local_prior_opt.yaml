@@ -1,0 +1,89 @@
+project:
+  name: A3_DINOv2_IPGFA_Local_PriorOpt
+  save_dir: ./outputs/ablations/a3_ipgfa_local_prior_opt
+
+dataset:
+  name: NUDT-SIRST
+  root: ./dataset/NUDT-SIRST
+  train_image_dir: images
+  train_mask_dir: masks
+  val_image_dir: images
+  val_mask_dir: masks
+  test_image_dir: images
+  test_mask_dir: masks
+  train_index_file: img_idx/train_NUDT-SIRST.txt
+  test_index_file: img_idx/test_NUDT-SIRST.txt
+  image_size: 512
+  num_workers: 0
+
+model:
+  name: ippf_net
+  backbone: dinov2_vits14
+  feature_channels: 384
+  freeze_backbone: true
+  decoder: tiny_target
+  use_prior: true
+  use_sam_prompt: false
+
+ipg:
+  enabled: true
+  kernel_size: 5,7,11
+  contrast_mode: snr_positive
+  normalize_mode: robust
+  learnable_weights: true
+
+pga:
+  enabled: true
+  mode: residual
+  hidden_channels: 32
+  initial_modulation: 0.2
+
+local_detail:
+  enabled: true
+  channels: 128
+  fusion_stage: 1
+
+decoder:
+  name: tiny_target
+  base_channels: 128
+  growth_rate: 64
+  num_dense_layers: 3
+  use_edge_head: false
+
+sam_refine:
+  enabled: false
+  prompt_type: box
+
+train:
+  epochs: 200
+  batch_size: 4
+  lr: 0.0001
+  weight_decay: 0.0001
+  optimizer: AdamW
+  loss: BCEWithDiceLoss
+  save_interval: 0
+  save_last: false
+  keep_best_history: false
+  eval_interval: 20
+  threshold: 0.5
+  device: cuda
+
+edge_aux:
+  enabled: false
+  width: 3
+  loss_weight: 2.0
+
+eval:
+  batch_size: 1
+  threshold: 0.5
+  checkpoint: ./outputs/ablations/a3_ipgfa_local_prior_opt/checkpoints/best.pth
+
+infer:
+  threshold: 0.5
+  checkpoint: ./outputs/ablations/a3_ipgfa_local_prior_opt/checkpoints/best.pth
+  save_dir: ./outputs/ablations/a3_ipgfa_local_prior_opt/results
+
+log:
+  use_tensorboard: false
+  log_interval: 0
+  log_dir: ./outputs/ablations/a3_ipgfa_local_prior_opt/logs

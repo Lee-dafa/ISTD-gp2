@@ -24,8 +24,17 @@ class LocalContrastPrior(nn.Module):
     ):
         super().__init__()
 
-        if contrast_mode not in {"abs", "positive"}:
-            raise ValueError("contrast_mode must be 'abs' or 'positive'.")
+        valid_contrast_modes = {
+            "abs",
+            "positive",
+            "snr_positive",
+            "annular_snr_positive",
+        }
+        if contrast_mode not in valid_contrast_modes:
+            raise ValueError(
+                "contrast_mode must be one of: "
+                f"{', '.join(sorted(valid_contrast_modes))}."
+            )
         if normalize_mode not in {"minmax", "robust"}:
             raise ValueError("normalize_mode must be 'minmax' or 'robust'.")
 
@@ -72,8 +81,26 @@ class LocalContrastPrior(nn.Module):
 
             if self.contrast_mode == "abs":
                 contrast = torch.abs(gray_image - local_mean)
-            else:
+            elif self.contrast_mode == "positive":
                 contrast = F.relu(gray_image - local_mean)
+            elif self.contrast_mode == "snr_positive":
+                local_square_mean = F.avg_pool2d(
+                    padded * padded,
+                    kernel_size=kernel_size,
+                    stride=1,
+                    padding=0,
+                )
+                local_var = (local_square_mean - local_mean * local_mean).clamp_min(0.0)
+                local_std = torch.sqrt(local_var + self.eps)
+                contrast = F.relu(gray_image - local_mean) / (local_std + self.eps)
+            else:
+                background_mean, background_std = self._annular_background_stats(
+                    gray_image,
+                    outer_kernel_size=kernel_size,
+                )
+                contrast = F.relu(gray_image - background_mean) / (
+                    background_std + self.eps
+                )
 
             prior_maps.append(self._normalize(contrast))
 
@@ -108,6 +135,57 @@ class LocalContrastPrior(nn.Module):
                 )
 
         return kernel_sizes
+
+    def _annular_background_stats(self, gray_image, outer_kernel_size):
+        inner_kernel_size = self._inner_kernel_size(outer_kernel_size)
+        outer_mean = self._local_mean(gray_image, outer_kernel_size)
+        inner_mean = self._local_mean(gray_image, inner_kernel_size)
+        outer_square_mean = self._local_mean(gray_image * gray_image, outer_kernel_size)
+        inner_square_mean = self._local_mean(gray_image * gray_image, inner_kernel_size)
+
+        outer_area = float(outer_kernel_size * outer_kernel_size)
+        inner_area = float(inner_kernel_size * inner_kernel_size)
+        background_area = outer_area - inner_area
+
+        background_mean = (
+            outer_mean * outer_area - inner_mean * inner_area
+        ) / background_area
+        background_square_mean = (
+            outer_square_mean * outer_area - inner_square_mean * inner_area
+        ) / background_area
+        background_var = (
+            background_square_mean - background_mean * background_mean
+        ).clamp_min(0.0)
+        background_std = torch.sqrt(background_var + self.eps)
+
+        return background_mean, background_std
+
+    @staticmethod
+    def _inner_kernel_size(outer_kernel_size):
+        if outer_kernel_size <= 3:
+            return 1
+
+        inner_kernel_size = outer_kernel_size // 2
+        if inner_kernel_size % 2 == 0:
+            inner_kernel_size += 1
+        if inner_kernel_size >= outer_kernel_size:
+            inner_kernel_size = outer_kernel_size - 2
+        return max(1, inner_kernel_size)
+
+    @staticmethod
+    def _local_mean(x, kernel_size):
+        padding = kernel_size // 2
+        padded = F.pad(
+            x,
+            pad=(padding, padding, padding, padding),
+            mode="replicate",
+        )
+        return F.avg_pool2d(
+            padded,
+            kernel_size=kernel_size,
+            stride=1,
+            padding=0,
+        )
 
     def _normalize(self, x):
         if self.normalize_mode == "robust":

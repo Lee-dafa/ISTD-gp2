@@ -274,11 +274,34 @@ def build_ippf_net(config=None):
     ipg_config = _section(config, "ipg")
     pga_config = _section(config, "pga")
     local_config = _section(config, "local_detail")
+    pyramid_config = _section(config, "feature_pyramid")
     decoder_config = _section(config, "decoder")
     edge_config = _section(config, "edge_aux")
 
     feature_channels = int(_value(model_config, "feature_channels", 384))
     local_channels = int(_value(local_config, "channels", 128))
+    local_pyramid_channels = int(_value(local_config, "pyramid_channels", 192))
+    use_multilevel_dino = bool(_value(pyramid_config, "multilevel_dino", False))
+    use_hybrid_fpn = bool(_value(pyramid_config, "hybrid_fpn", False))
+    dino_out_indices = _int_sequence(
+        _value(pyramid_config, "dino_out_indices", (2, 5, 8, 11))
+    )
+    if use_multilevel_dino and len(dino_out_indices) != 4:
+        raise ValueError(
+            "IPPF-Net multi-level DINO fusion currently requires exactly "
+            f"four output indices, got {dino_out_indices}."
+        )
+    freeze_backbone = bool(_value(model_config, "freeze_backbone", True))
+    trainable_blocks = (
+        0
+        if freeze_backbone
+        else int(_value(model_config, "trainable_blocks", 2))
+    )
+    encoder = DINOv2Encoder(
+        model_name=_value(model_config, "backbone", "dinov2_vits14"),
+        trainable_blocks=trainable_blocks,
+        out_indices=dino_out_indices if use_multilevel_dino else None,
+    )
     use_ipgfa = bool(
         _first_not_none(
             _value(ipg_config, "enabled", None),
@@ -288,6 +311,7 @@ def build_ippf_net(config=None):
     )
     use_pga = bool(_value(pga_config, "enabled", True))
     use_local_detail = bool(_value(local_config, "enabled", True))
+    local_prior_guidance = bool(_value(local_config, "prior_guidance", False))
     use_edge_head = bool(
         _first_not_none(
             _value(decoder_config, "use_edge_head", None),
@@ -314,16 +338,23 @@ def build_ippf_net(config=None):
         )
 
     return IPPFNet(
+        encoder=encoder,
         ipgfa=ipgfa,
         feature_channels=feature_channels,
         local_channels=local_channels,
         use_ipgfa=use_ipgfa,
         use_local_detail=use_local_detail,
+        local_prior_guidance=local_prior_guidance,
+        local_prior_gain=float(_value(local_config, "prior_gain", 0.2)),
         use_edge_head=use_edge_head,
         local_fusion_stage=int(_value(local_config, "fusion_stage", 1)),
         decoder_base_channels=int(_value(decoder_config, "base_channels", 128)),
         decoder_growth_rate=int(_value(decoder_config, "growth_rate", 64)),
         decoder_num_dense_layers=int(_value(decoder_config, "num_dense_layers", 3)),
+        use_multilevel_dino=use_multilevel_dino,
+        use_hybrid_fpn=use_hybrid_fpn,
+        fpn_channels=int(_value(pyramid_config, "fpn_channels", 128)),
+        local_pyramid_channels=local_pyramid_channels,
     )
 
 
@@ -355,12 +386,23 @@ def _kernel_sizes(value):
     return tuple(int(item) for item in value)
 
 
-def freeze_backbone_if_needed(model, freeze_backbone=True):
-    if not freeze_backbone or not hasattr(model, "encoder"):
+def _int_sequence(value):
+    if isinstance(value, int):
+        return (value,)
+    if isinstance(value, str):
+        stripped = value.strip().strip("[]()")
+        parts = [part.strip() for part in stripped.replace(";", ",").split(",")]
+        return tuple(int(part) for part in parts if part)
+    return tuple(int(item) for item in value)
+
+
+def freeze_backbone_if_needed(model, freeze_backbone=True, trainable_blocks=2):
+    if not hasattr(model, "encoder"):
         return
     if isinstance(model.encoder, DINOv2Encoder):
-        for param in model.encoder.parameters():
-            param.requires_grad = False
+        model.encoder.set_trainable_blocks(
+            0 if freeze_backbone else trainable_blocks
+        )
 
 
 def get_trainable_parameters(model):

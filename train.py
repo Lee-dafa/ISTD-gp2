@@ -29,6 +29,8 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--eval-batch-size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--backbone-lr", type=float, default=None)
+    parser.add_argument("--trainable-blocks", type=int, default=None)
     parser.add_argument("--weight-decay", type=float, default=None)
     parser.add_argument("--loss", type=str, default=None)
     parser.add_argument("--edge-aux", dest="edge_aux", action="store_true", default=None)
@@ -40,6 +42,12 @@ def parse_args():
     parser.add_argument("--save-interval", type=int, default=None)
     parser.add_argument("--save-last", dest="save_last", action="store_true", default=None)
     parser.add_argument("--no-save-last", dest="save_last", action="store_false")
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Resume training from a checkpoint, for example outputs/.../best.pth.",
+    )
     parser.add_argument(
         "--keep-best-history",
         dest="keep_best_history",
@@ -92,6 +100,13 @@ def resolve_args(args):
     args.freeze_backbone = bool(
         first_not_none(get_config_value(config, ("model", "freeze_backbone")), True)
     )
+    args.trainable_blocks = int(
+        first_not_none(
+            args.trainable_blocks,
+            get_config_value(config, ("model", "trainable_blocks")),
+            2,
+        )
+    )
     args.image_dir = first_not_none(
         get_config_value(config, ("dataset", "train_image_dir")),
         "images",
@@ -136,6 +151,13 @@ def resolve_args(args):
     )
     args.lr = float(
         first_not_none(args.lr, get_config_value(config, ("train", "lr")), 1e-4)
+    )
+    args.backbone_lr = float(
+        first_not_none(
+            args.backbone_lr,
+            get_config_value(config, ("train", "backbone_lr")),
+            args.lr * 0.1,
+        )
     )
     args.weight_decay = float(
         first_not_none(
@@ -198,6 +220,11 @@ def resolve_args(args):
             False,
         )
     )
+    args.resume = first_not_none(
+        args.resume,
+        get_config_value(config, ("train", "resume")),
+        None,
+    )
     args.eval_interval = int(
         first_not_none(
             args.eval_interval,
@@ -236,6 +263,38 @@ def get_device(device_arg):
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested, but torch.cuda.is_available() is False.")
     return device
+
+
+def build_optimizer(model, head_lr, backbone_lr, weight_decay):
+    backbone_params = []
+    if hasattr(model, "encoder") and hasattr(model.encoder, "backbone"):
+        backbone_params = [
+            param
+            for param in model.encoder.backbone.parameters()
+            if param.requires_grad
+        ]
+
+    backbone_param_ids = {id(param) for param in backbone_params}
+    head_params = [
+        param
+        for param in model.parameters()
+        if param.requires_grad and id(param) not in backbone_param_ids
+    ]
+
+    param_groups = []
+    if backbone_params:
+        param_groups.append({"params": backbone_params, "lr": backbone_lr})
+    if head_params:
+        param_groups.append({"params": head_params, "lr": head_lr})
+
+    if not param_groups:
+        raise RuntimeError("No trainable parameters found. Check model and freeze settings.")
+
+    optimizer = torch.optim.AdamW(
+        param_groups,
+        weight_decay=weight_decay,
+    )
+    return optimizer, backbone_params, head_params
 
 
 def build_dataset(args, split):
@@ -418,9 +477,40 @@ def save_best_checkpoint(
     return best_path
 
 
+def load_resume_checkpoint(resume_path, device):
+    checkpoint_path = Path(resume_path)
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Resume checkpoint not found: {checkpoint_path}")
+
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    if "model_state_dict" not in checkpoint:
+        raise RuntimeError(
+            "Resume checkpoint must contain model_state_dict. "
+            f"Got keys: {sorted(checkpoint.keys())}"
+        )
+
+    return checkpoint_path, checkpoint
+
+
+def move_optimizer_state_to_device(optimizer, device):
+    for state in optimizer.state.values():
+        for key, value in state.items():
+            if torch.is_tensor(value):
+                state[key] = value.to(device)
+
+
 def main():
     args = resolve_args(parse_args())
     device = get_device(args.device)
+
+    resume_path = None
+    resume_checkpoint = None
+    if args.resume is not None:
+        resume_path, resume_checkpoint = load_resume_checkpoint(args.resume, device)
+        if args.model_config is None and resume_checkpoint.get("model_config") is not None:
+            args.model_config = resume_checkpoint["model_config"]
+        if args.model_name is None and resume_checkpoint.get("model_name") is not None:
+            args.model_name = resume_checkpoint["model_name"]
 
     train_dataset = build_dataset(args, split="train")
     test_dataset = build_dataset(args, split="test")
@@ -441,7 +531,11 @@ def main():
     )
 
     model = build_model(args.model_name, config=args.model_config).to(device)
-    freeze_backbone_if_needed(model, freeze_backbone=args.freeze_backbone)
+    freeze_backbone_if_needed(
+        model,
+        freeze_backbone=args.freeze_backbone,
+        trainable_blocks=args.trainable_blocks,
+    )
     trainable_params = get_trainable_parameters(model)
 
     if not trainable_params:
@@ -453,9 +547,10 @@ def main():
         if args.edge_aux
         else mask_criterion
     )
-    optimizer = torch.optim.AdamW(
-        trainable_params,
-        lr=args.lr,
+    optimizer, backbone_params, head_params = build_optimizer(
+        model,
+        head_lr=args.lr,
+        backbone_lr=args.backbone_lr,
         weight_decay=args.weight_decay,
     )
 
@@ -466,6 +561,31 @@ def main():
         "width": args.edge_width,
         "loss_weight": args.edge_loss_weight,
     }
+    start_epoch = 1
+
+    if resume_checkpoint is not None:
+        model.load_state_dict(resume_checkpoint["model_state_dict"])
+        if "optimizer_state_dict" in resume_checkpoint:
+            try:
+                optimizer.load_state_dict(resume_checkpoint["optimizer_state_dict"])
+                move_optimizer_state_to_device(optimizer, device)
+            except ValueError as exc:
+                print(
+                    "Skipped optimizer state because its parameter groups do not "
+                    f"match the current fine-tuning setup: {exc}"
+                )
+
+        resumed_epoch = int(resume_checkpoint.get("epoch", 0))
+        start_epoch = resumed_epoch + 1
+        resume_metrics = resume_checkpoint.get("metrics") or {}
+        if "iou" in resume_metrics:
+            best_iou = float(resume_metrics["iou"])
+
+        print(f"Resumed checkpoint: {resume_path}")
+        print(f"Resumed from epoch: {resumed_epoch}")
+        print(f"Next epoch: {start_epoch}")
+        if best_iou >= 0.0:
+            print(f"Resumed best IoU: {best_iou:.4f}")
 
     print(f"Device: {device}")
     print(f"Dataset: {args.dataset_name}")
@@ -482,6 +602,18 @@ def main():
         f"loss_weight={args.edge_loss_weight}"
     )
     print(f"Freeze DINOv2 backbone: {args.freeze_backbone}")
+    print(
+        "Trainable DINOv2 blocks: "
+        f"{0 if args.freeze_backbone else args.trainable_blocks}"
+    )
+    print(
+        f"Backbone parameters: {sum(param.numel() for param in backbone_params):,} "
+        f"(lr={args.backbone_lr:g})"
+    )
+    print(
+        f"Head parameters: {sum(param.numel() for param in head_params):,} "
+        f"(lr={args.lr:g})"
+    )
     print(f"Trainable parameters: {sum(param.numel() for param in trainable_params):,}")
     print(f"Batches per epoch: {len(train_loader)}")
     print(
@@ -494,7 +626,14 @@ def main():
     else:
         print("Batch log interval: disabled")
 
-    for epoch in range(1, args.epochs + 1):
+    if start_epoch > args.epochs:
+        print(
+            f"Nothing to train: resume checkpoint epoch is {start_epoch - 1}, "
+            f"but target epochs is {args.epochs}."
+        )
+        return
+
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         running_loss = 0.0
         seen_samples = 0
